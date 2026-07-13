@@ -16,6 +16,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <rclcpp/executors.hpp>
 #include <rclcpp/allocator/allocator_common.hpp>
@@ -193,6 +194,8 @@ protected:
   bool service_name_should_be_checked_ = false;
   const std::chrono::milliseconds service_timeout_;
   const std::chrono::milliseconds wait_for_service_timeout_;
+  const int request_resend_attempts_;
+  const std::chrono::milliseconds request_resend_delay_;
 
 private:
   std::shared_ptr<ServiceClientInstance> srv_instance_;
@@ -203,7 +206,22 @@ private:
   bool response_received_;
   typename Response::SharedPtr response_;
 
+  // Transparent request-resend state (reset on each fresh run in the IDLE
+  // branch). The service is occasionally briefly unready or times out when
+  // accepting a request; those are transport glitches, not real failures. We
+  // silently re-send up to request_resend_attempts_ times, staying RUNNING, so
+  // the parent BT node never sees a spurious FAILURE.
+  int resend_count_ = 0;
+  bool resend_pending_ = false;
+  rclcpp::Time resend_ready_time_;
+
   bool createClient(const std::string& service_name);
+
+  // Called when a request was not accepted (SERVICE_UNREACHABLE /
+  // SERVICE_TIMEOUT). Schedules a delayed internal re-send and returns RUNNING
+  // while budget remains; otherwise returns {} (empty) to signal the caller to
+  // surface the real onFailure(error).
+  std::optional<NodeStatus> tryResendOnAcceptanceFailure(ServiceNodeErrorCode error);
 };
 
 //----------------------------------------------------------------
@@ -236,6 +254,8 @@ inline RosServiceNode<T>::RosServiceNode(const std::string& instance_name,
   , node_(params.nh)
   , service_timeout_(params.server_timeout)
   , wait_for_service_timeout_(params.wait_for_server_timeout)
+  , request_resend_attempts_(params.goal_resend_attempts)
+  , request_resend_delay_(params.goal_resend_delay)
 {
   // check port remapping
   auto portIt = config().input_ports.find("service_name");
@@ -349,10 +369,28 @@ inline NodeStatus RosServiceNode<T>::tick()
     return status;
   };
 
-  // first step to be done only at the beginning of the Action
-  if(status() == BT::NodeStatus::IDLE)
+  // The request-send block runs on a fresh start (status == IDLE) or on a
+  // scheduled internal re-send after an acceptance glitch (status already
+  // RUNNING, resend_pending_ set, delay elapsed). The resend budget resets only
+  // on a genuinely new run, never on an internal re-send.
+  const bool fresh_start = (status() == BT::NodeStatus::IDLE);
+  bool do_send_request = fresh_start;
+  if(resend_pending_ && now() >= resend_ready_time_)
+  {
+    resend_pending_ = false;
+    do_send_request = true;
+  }
+
+  // first step to be done only at the beginning of the Action, or on a resend
+  if(do_send_request)
   {
     setStatus(NodeStatus::RUNNING);
+
+    if(fresh_start)
+    {
+      resend_count_ = 0;
+      resend_pending_ = false;
+    }
 
     response_received_ = false;
     future_response_ = {};
@@ -369,7 +407,11 @@ inline NodeStatus RosServiceNode<T>::tick()
     // Check if server is ready
     if(!srv_instance_->service_client->service_is_ready())
     {
-      return onFailure(SERVICE_UNREACHABLE);
+      if(auto resend = tryResendOnAcceptanceFailure(SERVICE_UNREACHABLE))
+      {
+        return *resend;
+      }
+      return CheckStatus(onFailure(SERVICE_UNREACHABLE));
     }
 
     future_response_ = srv_instance_->service_client->async_send_request(request).share();
@@ -380,6 +422,14 @@ inline NodeStatus RosServiceNode<T>::tick()
 
   if(status() == NodeStatus::RUNNING)
   {
+    // An internal re-send is scheduled but its delay has not elapsed yet. Keep
+    // the node alive (no request is in flight) and let a later tick trigger the
+    // actual re-send above.
+    if(resend_pending_)
+    {
+      return NodeStatus::RUNNING;
+    }
+
     srv_instance_->callback_executor.spin_some();
 
     // FIRST case: check if the goal request has a timeout
@@ -396,6 +446,10 @@ inline NodeStatus RosServiceNode<T>::tick()
       {
         if((now() - time_request_sent_) > timeout)
         {
+          if(auto resend = tryResendOnAcceptanceFailure(SERVICE_TIMEOUT))
+          {
+            return *resend;
+          }
           return CheckStatus(onFailure(SERVICE_TIMEOUT));
         }
         else
@@ -419,6 +473,37 @@ inline NodeStatus RosServiceNode<T>::tick()
     // SECOND case: response received
     return CheckStatus(onResponseReceived(response_));
   }
+  return NodeStatus::RUNNING;
+}
+
+template <class T>
+inline std::optional<NodeStatus>
+RosServiceNode<T>::tryResendOnAcceptanceFailure(ServiceNodeErrorCode error)
+{
+  // Only the acceptance-glitch codes reach here. If the budget is exhausted
+  // (or resending is disabled), signal the caller to surface the real failure.
+  if(resend_count_ >= request_resend_attempts_)
+  {
+    if(request_resend_attempts_ > 0)
+    {
+      RCLCPP_ERROR(logger(),
+                   "%s: request not accepted (%s) after %d internal resend(s); "
+                   "surfacing failure.",
+                   name().c_str(), toStr(error), request_resend_attempts_);
+    }
+    return std::nullopt;
+  }
+
+  resend_count_++;
+  resend_pending_ = true;
+  resend_ready_time_ = now() + rclcpp::Duration(request_resend_delay_);
+  RCLCPP_WARN(logger(),
+              "%s: request not accepted (%s); transparent internal resend %d/%d "
+              "in %ld ms.",
+              name().c_str(), toStr(error), resend_count_, request_resend_attempts_,
+              static_cast<long>(request_resend_delay_.count()));
+  // Stay RUNNING; the scheduled re-send happens on a later tick once the delay
+  // has elapsed, so the parent never sees a spurious FAILURE.
   return NodeStatus::RUNNING;
 }
 

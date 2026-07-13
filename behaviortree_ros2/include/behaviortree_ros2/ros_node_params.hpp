@@ -41,6 +41,18 @@ struct RosNodeParams
   // timeout used when detecting the server the first time
   std::chrono::milliseconds wait_for_server_timeout = std::chrono::milliseconds(500);
 
+  // Number of transparent internal re-sends attempted when the server refuses,
+  // times out on, or is briefly unready when accepting a goal (RosActionNode) or
+  // request (RosServiceNode). These are transport-level acceptance glitches, NOT
+  // real action/service failures: the node keeps returning RUNNING while it
+  // re-sends, so the parent BT node never sees a spurious FAILURE. Once the
+  // budget is exhausted, the real onFailure(...) fires so genuine fallbacks work.
+  // Set to 0 to disable and restore the stock fail-fast behavior.
+  int goal_resend_attempts = 3;
+  // Delay between internal re-send attempts (non-blocking, gated on the node
+  // clock across ticks).
+  std::chrono::milliseconds goal_resend_delay = std::chrono::milliseconds(100);
+
   RosNodeParams() = default;
   RosNodeParams(std::shared_ptr<rclcpp::Node> node) : nh(node)
   {}

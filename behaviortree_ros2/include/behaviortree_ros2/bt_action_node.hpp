@@ -233,6 +233,8 @@ protected:
   bool action_name_should_be_checked_ = false;
   const std::chrono::milliseconds server_timeout_;
   const std::chrono::milliseconds wait_for_server_timeout_;
+  const int goal_resend_attempts_;
+  const std::chrono::milliseconds goal_resend_delay_;
   std::string action_client_key_;
 
 private:
@@ -244,7 +246,22 @@ private:
   bool goal_received_;
   WrappedResult result_;
 
+  // Transparent goal-resend state (reset on each fresh run in the IDLE branch).
+  // The server occasionally refuses / times out / is briefly unready when
+  // accepting a goal; those are transport glitches, not real failures. We
+  // silently re-send up to goal_resend_attempts_ times, staying RUNNING, so the
+  // parent BT node never sees a spurious FAILURE.
+  int resend_count_ = 0;
+  bool resend_pending_ = false;
+  rclcpp::Time resend_ready_time_;
+
   bool createClient(const std::string& action_name);
+
+  // Called when a goal was not accepted (SERVER_UNREACHABLE / SEND_GOAL_TIMEOUT /
+  // GOAL_REJECTED_BY_SERVER). Schedules a delayed internal re-send and returns
+  // RUNNING while budget remains; otherwise returns {} (empty) to signal the
+  // caller to surface the real onFailure(error).
+  std::optional<NodeStatus> tryResendOnAcceptanceFailure(ActionNodeErrorCode error);
 };
 
 //----------------------------------------------------------------
@@ -269,6 +286,8 @@ inline RosActionNode<T>::RosActionNode(const std::string& instance_name,
   , node_(params.nh)
   , server_timeout_(params.server_timeout)
   , wait_for_server_timeout_(params.wait_for_server_timeout)
+  , goal_resend_attempts_(params.goal_resend_attempts)
+  , goal_resend_delay_(params.goal_resend_delay)
 {
   // Three cases:
   // - we use the default action_name in RosNodeParams when port is empty
@@ -390,10 +409,32 @@ inline NodeStatus RosActionNode<T>::tick()
     return status;
   };
 
-  // first step to be done only at the beginning of the Action
-  if(status() == BT::NodeStatus::IDLE)
+  // The goal-send block runs in two situations:
+  //  1. A fresh start (status == IDLE): reset everything, including the
+  //     transparent-resend budget.
+  //  2. A scheduled internal re-send after an acceptance glitch (status is
+  //     already RUNNING, resend_pending_ set, delay elapsed): re-send the goal
+  //     WITHOUT resetting resend_count_, so the budget is honored.
+  const bool fresh_start = (status() == BT::NodeStatus::IDLE);
+  bool do_send_goal = fresh_start;
+  if(resend_pending_ && now() >= resend_ready_time_)
+  {
+    resend_pending_ = false;
+    do_send_goal = true;
+  }
+
+  // first step to be done only at the beginning of the Action, or on a resend
+  if(do_send_goal)
   {
     setStatus(NodeStatus::RUNNING);
+
+    if(fresh_start)
+    {
+      // Reset the transparent-resend budget only on a genuinely new run, not on
+      // each internal re-send.
+      resend_count_ = 0;
+      resend_pending_ = false;
+    }
 
     goal_received_ = false;
     future_goal_handle_ = {};
@@ -446,7 +487,11 @@ inline NodeStatus RosActionNode<T>::tick()
     // Check if server is ready
     if(!action_client->action_server_is_ready())
     {
-      return onFailure(SERVER_UNREACHABLE, {});
+      if(auto resend = tryResendOnAcceptanceFailure(SERVER_UNREACHABLE))
+      {
+        return *resend;
+      }
+      return CheckStatus(onFailure(SERVER_UNREACHABLE, {}));
     }
 
     future_goal_handle_ = action_client->async_send_goal(goal, goal_options);
@@ -457,6 +502,14 @@ inline NodeStatus RosActionNode<T>::tick()
 
   if(status() == NodeStatus::RUNNING)
   {
+    // An internal re-send is scheduled but its delay has not elapsed yet. Keep
+    // the node alive (no goal is in flight — future_goal_handle_ was cleared)
+    // and let a later tick trigger the actual re-send above.
+    if(resend_pending_)
+    {
+      return NodeStatus::RUNNING;
+    }
+
     std::unique_lock<std::mutex> lock(getMutex());
     client_instance_->callback_executor.spin_some();
 
@@ -473,6 +526,10 @@ inline NodeStatus RosActionNode<T>::tick()
       {
         if((now() - time_goal_sent_) > timeout)
         {
+          if(auto resend = tryResendOnAcceptanceFailure(SEND_GOAL_TIMEOUT))
+          {
+            return *resend;
+          }
           return CheckStatus(onFailure(SEND_GOAL_TIMEOUT, {}));
         }
         else
@@ -488,6 +545,10 @@ inline NodeStatus RosActionNode<T>::tick()
 
         if(!goal_handle_)
         {
+          if(auto resend = tryResendOnAcceptanceFailure(GOAL_REJECTED_BY_SERVER))
+          {
+            return *resend;
+          }
           return CheckStatus(onFailure(GOAL_REJECTED_BY_SERVER));
         }
       }
@@ -516,6 +577,38 @@ inline NodeStatus RosActionNode<T>::tick()
       }
     }
   }
+  return NodeStatus::RUNNING;
+}
+
+template <class T>
+inline std::optional<NodeStatus>
+RosActionNode<T>::tryResendOnAcceptanceFailure(ActionNodeErrorCode error)
+{
+  // Only the acceptance-glitch codes reach here. If the budget is exhausted
+  // (or resending is disabled), signal the caller to surface the real failure.
+  if(resend_count_ >= goal_resend_attempts_)
+  {
+    if(goal_resend_attempts_ > 0)
+    {
+      RCLCPP_ERROR(logger(),
+                   "%s: goal not accepted (%s) after %d internal resend(s); "
+                   "surfacing failure.",
+                   name().c_str(), toStr(error), goal_resend_attempts_);
+    }
+    return std::nullopt;
+  }
+
+  resend_count_++;
+  resend_pending_ = true;
+  resend_ready_time_ = now() + rclcpp::Duration(goal_resend_delay_);
+  RCLCPP_WARN(logger(),
+              "%s: goal not accepted (%s); transparent internal resend %d/%d in "
+              "%ld ms.",
+              name().c_str(), toStr(error), resend_count_, goal_resend_attempts_,
+              static_cast<long>(goal_resend_delay_.count()));
+  // Stay RUNNING; the scheduled re-send happens on a later tick once the delay
+  // has elapsed. The node remains RUNNING in between so the parent never sees a
+  // spurious FAILURE.
   return NodeStatus::RUNNING;
 }
 
