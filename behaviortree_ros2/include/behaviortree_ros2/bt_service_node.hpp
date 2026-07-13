@@ -254,8 +254,10 @@ inline RosServiceNode<T>::RosServiceNode(const std::string& instance_name,
       createClient(bb_service_name);
     }
   }
-  // no port value or it is empty. Use the default port value
-  if(!srv_instance_ && !params.default_port_value.empty())
+  // no port value or it is empty. Use the default port value.
+  // Skip if service_name is a blackboard pointer (will be resolved at tick time).
+  if(!srv_instance_ && !service_name_should_be_checked_ &&
+     !params.default_port_value.empty())
   {
     createClient(params.default_port_value);
   }
