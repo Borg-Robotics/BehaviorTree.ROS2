@@ -53,8 +53,10 @@ This happens if:
 1. Ticking the tree returns SUCCESS/FAILURE
 2. The `rclcpp_action::Client` cancels the action.
 3. Callback `onLoopAfterTick`cancels the execution.
+4. Ticking the tree throws. `status` is FAILURE, and the exception message stays the
+   action's `return_message`, whatever this callback returns.
 
-Argument `was_cancelled`is true in the 1st case, false otherwise.
+Argument `was_cancelled`is true in the 2nd case, false otherwise.
 
 ### std::optional<std::string> onLoopFeedback()
 

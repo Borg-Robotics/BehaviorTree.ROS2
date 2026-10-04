@@ -264,6 +264,16 @@ void TreeExecutionServer::execute(
   {
     action_result->return_message = std::string("Behavior Tree exception:") + ex.what();
     RCLCPP_ERROR(kLogger, action_result->return_message.c_str());
+    // The goal ends here as well, so the completion hook runs; the exception
+    // message stays the result.
+    try
+    {
+      onTreeExecutionCompleted(BT::NodeStatus::FAILURE, false);
+    }
+    catch(const std::exception& hook_ex)
+    {
+      RCLCPP_ERROR(kLogger, "onTreeExecutionCompleted threw: %s", hook_ex.what());
+    }
     goal_handle->abort(action_result);
     return;
   }
