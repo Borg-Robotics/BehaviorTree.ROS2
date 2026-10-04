@@ -25,6 +25,7 @@
 #include "rclcpp_action/rclcpp_action.hpp"
 
 #include "behaviortree_ros2/ros_node_params.hpp"
+#include "behaviortree_ros2/ros_request_status.hpp"
 
 namespace BT
 {
@@ -78,7 +79,7 @@ inline const char* toStr(const ActionNodeErrorCode& err)
  * 2. Otherwise, use the value in RosNodeParams::default_port_value
  */
 template <class ActionT>
-class RosActionNode : public BT::ActionNodeBase
+class RosActionNode : public BT::ActionNodeBase, public RosRequestStatus
 {
 public:
   // Type definitions
@@ -179,6 +180,8 @@ public:
 
   NodeStatus tick() override;
 
+  bool requestInFlight() const override;
+
   /// Can be used to change the name of the action programmatically
   void setActionName(const std::string& action_name);
 
@@ -235,6 +238,7 @@ protected:
   const std::chrono::milliseconds wait_for_server_timeout_;
   const int goal_resend_attempts_;
   const std::chrono::milliseconds goal_resend_delay_;
+  const std::function<bool()> may_send_;
   std::string action_client_key_;
 
 private:
@@ -254,6 +258,9 @@ private:
   int resend_count_ = 0;
   bool resend_pending_ = false;
   rclcpp::Time resend_ready_time_;
+
+  // A send held by the gate (RosNodeParams::may_send): RUNNING, nothing in flight.
+  bool send_held_ = false;
 
   bool createClient(const std::string& action_name);
 
@@ -288,6 +295,7 @@ inline RosActionNode<T>::RosActionNode(const std::string& instance_name,
   , wait_for_server_timeout_(params.wait_for_server_timeout)
   , goal_resend_attempts_(params.goal_resend_attempts)
   , goal_resend_delay_(params.goal_resend_delay)
+  , may_send_(params.may_send)
 {
   // Three cases:
   // - we use the default action_name in RosNodeParams when port is empty
@@ -409,32 +417,40 @@ inline NodeStatus RosActionNode<T>::tick()
     return status;
   };
 
-  // The goal-send block runs in two situations:
+  // The goal-send block runs in three situations:
   //  1. A fresh start (status == IDLE): reset everything, including the
   //     transparent-resend budget.
   //  2. A scheduled internal re-send after an acceptance glitch (status is
   //     already RUNNING, resend_pending_ set, delay elapsed): re-send the goal
   //     WITHOUT resetting resend_count_, so the budget is honored.
+  //  3. A send held by the gate (RosNodeParams::may_send), asking again.
   const bool fresh_start = (status() == BT::NodeStatus::IDLE);
-  bool do_send_goal = fresh_start;
+  if(fresh_start)
+  {
+    // Reset the transparent-resend budget only on a genuinely new run, not on
+    // each internal re-send.
+    resend_count_ = 0;
+    resend_pending_ = false;
+  }
+  bool do_send_goal = fresh_start || send_held_;
   if(resend_pending_ && now() >= resend_ready_time_)
   {
     resend_pending_ = false;
     do_send_goal = true;
   }
 
+  // While the gate is closed, hold the send: RUNNING, nothing in flight.
+  if(do_send_goal && may_send_ && !may_send_())
+  {
+    send_held_ = true;
+    return NodeStatus::RUNNING;
+  }
+  send_held_ = false;
+
   // first step to be done only at the beginning of the Action, or on a resend
   if(do_send_goal)
   {
     setStatus(NodeStatus::RUNNING);
-
-    if(fresh_start)
-    {
-      // Reset the transparent-resend budget only on a genuinely new run, not on
-      // each internal re-send.
-      resend_count_ = 0;
-      resend_pending_ = false;
-    }
 
     goal_received_ = false;
     future_goal_handle_ = {};
@@ -617,9 +633,21 @@ inline void RosActionNode<T>::halt()
 {
   if(status() == BT::NodeStatus::RUNNING)
   {
+    if(send_held_)
+    {
+      // Nothing was sent, so there is nothing to cancel.
+      send_held_ = false;
+      return;
+    }
     cancelGoal();
     onHalt();
   }
+}
+
+template <class T>
+inline bool RosActionNode<T>::requestInFlight() const
+{
+  return status() == NodeStatus::RUNNING && !send_held_ && !resend_pending_;
 }
 
 template <class T>

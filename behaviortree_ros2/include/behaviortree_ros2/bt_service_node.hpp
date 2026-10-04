@@ -25,6 +25,7 @@
 #include "behaviortree_cpp/bt_factory.h"
 
 #include "behaviortree_ros2/ros_node_params.hpp"
+#include "behaviortree_ros2/ros_request_status.hpp"
 
 namespace BT
 {
@@ -72,7 +73,7 @@ inline const char* toStr(const ServiceNodeErrorCode& err)
  * 2. Otherwise, use the value in RosNodeParams::default_port_value
  */
 template <class ServiceT>
-class RosServiceNode : public BT::ActionNodeBase
+class RosServiceNode : public BT::ActionNodeBase, public RosRequestStatus
 {
 public:
   // Type definitions
@@ -117,6 +118,8 @@ public:
 
   /// The default halt() implementation.
   void halt() override;
+
+  bool requestInFlight() const override;
 
   /** setRequest is a callback that allows the user to set
    * the request message (ServiceT::Request).
@@ -196,6 +199,7 @@ protected:
   const std::chrono::milliseconds wait_for_service_timeout_;
   const int request_resend_attempts_;
   const std::chrono::milliseconds request_resend_delay_;
+  const std::function<bool()> may_send_;
 
 private:
   std::shared_ptr<ServiceClientInstance> srv_instance_;
@@ -214,6 +218,9 @@ private:
   int resend_count_ = 0;
   bool resend_pending_ = false;
   rclcpp::Time resend_ready_time_;
+
+  // A send held by the gate (RosNodeParams::may_send): RUNNING, nothing in flight.
+  bool send_held_ = false;
 
   bool createClient(const std::string& service_name);
 
@@ -256,6 +263,7 @@ inline RosServiceNode<T>::RosServiceNode(const std::string& instance_name,
   , wait_for_service_timeout_(params.wait_for_server_timeout)
   , request_resend_attempts_(params.goal_resend_attempts)
   , request_resend_delay_(params.goal_resend_delay)
+  , may_send_(params.may_send)
 {
   // check port remapping
   auto portIt = config().input_ports.find("service_name");
@@ -369,28 +377,36 @@ inline NodeStatus RosServiceNode<T>::tick()
     return status;
   };
 
-  // The request-send block runs on a fresh start (status == IDLE) or on a
+  // The request-send block runs on a fresh start (status == IDLE), on a
   // scheduled internal re-send after an acceptance glitch (status already
-  // RUNNING, resend_pending_ set, delay elapsed). The resend budget resets only
-  // on a genuinely new run, never on an internal re-send.
+  // RUNNING, resend_pending_ set, delay elapsed), or when a send held by the gate
+  // (RosNodeParams::may_send) asks again. The resend budget resets only on a
+  // genuinely new run, never on an internal re-send.
   const bool fresh_start = (status() == BT::NodeStatus::IDLE);
-  bool do_send_request = fresh_start;
+  if(fresh_start)
+  {
+    resend_count_ = 0;
+    resend_pending_ = false;
+  }
+  bool do_send_request = fresh_start || send_held_;
   if(resend_pending_ && now() >= resend_ready_time_)
   {
     resend_pending_ = false;
     do_send_request = true;
   }
 
+  // While the gate is closed, hold the send: RUNNING, nothing in flight.
+  if(do_send_request && may_send_ && !may_send_())
+  {
+    send_held_ = true;
+    return NodeStatus::RUNNING;
+  }
+  send_held_ = false;
+
   // first step to be done only at the beginning of the Action, or on a resend
   if(do_send_request)
   {
     setStatus(NodeStatus::RUNNING);
-
-    if(fresh_start)
-    {
-      resend_count_ = 0;
-      resend_pending_ = false;
-    }
 
     response_received_ = false;
     future_response_ = {};
@@ -512,8 +528,15 @@ inline void RosServiceNode<T>::halt()
 {
   if(status() == NodeStatus::RUNNING)
   {
+    send_held_ = false;
     resetStatus();
   }
+}
+
+template <class T>
+inline bool RosServiceNode<T>::requestInFlight() const
+{
+  return status() == NodeStatus::RUNNING && !send_held_ && !resend_pending_;
 }
 
 }  // namespace BT

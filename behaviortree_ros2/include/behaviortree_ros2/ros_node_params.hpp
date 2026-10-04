@@ -17,6 +17,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <string>
 #include <chrono>
+#include <functional>
 #include <memory>
 
 namespace BT
@@ -52,6 +53,14 @@ struct RosNodeParams
   // Delay between internal re-send attempts (non-blocking, gated on the node
   // clock across ticks).
   std::chrono::milliseconds goal_resend_delay = std::chrono::milliseconds(100);
+
+  // Optional send gate, shared by every node built from these params. While it
+  // returns false, a RosActionNode or RosServiceNode that is about to send a goal
+  // or request (a fresh start, or a scheduled re-send) holds instead: it stays
+  // RUNNING with nothing in flight and asks again on its next tick. It is never
+  // consulted for a goal already sent, and a cancel is never gated. Empty = always
+  // send (stock behavior).
+  std::function<bool()> may_send;
 
   RosNodeParams() = default;
   RosNodeParams(std::shared_ptr<rclcpp::Node> node) : nh(node)

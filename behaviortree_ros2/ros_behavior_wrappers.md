@@ -47,6 +47,17 @@ It is up to the user to define if this returns SUCCESS or FAILURE.
 Optional callback invoked when something goes wrong; you can override it.
 It must return either SUCCESS or FAILURE.
 
+# Send gate (Action and Service wrappers)
+
+`RosNodeParams::may_send` is an optional predicate shared by every node built from those params.
+While it returns false, a node that is about to send a goal or request (a fresh start, or a scheduled re-send) holds instead: it stays RUNNING with nothing in flight and asks again on its next tick.
+A goal already sent is never affected, and a cancel is never gated.
+A held node that is halted has sent nothing, so it resets without `cancelGoal()` or `onHalt()`.
+
+Both wrappers implement `BT::RosRequestStatus`, so code that walks a tree can call `requestInFlight()` without knowing the interface type.
+It is true from the send until a tick has processed the outcome, and false while the node holds or waits out a `goal_resend_delay`.
+Call it from the thread that ticks the tree.
+
 # ROS Topic Publisher Wrapper
 
 ### bool setMessage(TopicT& msg)
